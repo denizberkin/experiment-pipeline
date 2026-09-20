@@ -106,6 +106,20 @@ class Task3DataModule(DataModule[dict[str, DataLoader]]):
             )
         }
 
+        # Audit (Rule I.4): a per-epoch validation loss is required, and the only paired
+        # data is the three training subjects. Holding one out would change the model
+        # being reproduced, so instead a fixed, evenly strided, unaugmented subset of the
+        # training slices is scored each epoch. It is a training-set curve and is
+        # labelled as such; it exists to show the loss evolving continuously. Both
+        # options default off, so every earlier config is unchanged.
+        validation_on_train = bool(self.params.get("validation_on_train", False))
+        validation_samples = int(self.params.get("validation_samples", 0))
+        pretrain_validation_samples = int(self.params.get("pretrain_validation_samples", 0))
+        # Validation loaders are iterated once per epoch, so they neither need nor can
+        # afford eight persistent workers each: a Colab VM has 12 GB of RAM and every
+        # worker is a torch process. Two transient workers cover a few thousand slices.
+        validation_workers = min(num_workers, 2)
+
         if include_retro:
             unpaired = self._unpaired_datasets(
                 modalities, fields, crop_size, data_dir, preprocessed_dir if use_preprocessed else None
@@ -116,6 +130,30 @@ class Task3DataModule(DataModule[dict[str, DataLoader]]):
                 num_workers=num_workers,
                 shuffle=True,
                 seed=seed + 1,
+            )
+            if pretrain_validation_samples > 0:
+                data["pretrain_validation"] = self._loader(
+                    self._subsample(ConcatDataset(unpaired), pretrain_validation_samples),
+                    batch_size=batch_size,
+                    num_workers=validation_workers,
+                    shuffle=False,
+                    seed=seed + 2,
+                    persistent=False,
+                )
+
+        if validation_on_train and not holdout:
+            unaugmented = self._paired_datasets(
+                modalities, fields, crop_size, data_dir,
+                preprocessed_dir if use_preprocessed else None,
+                0.0, set(), exclude=True,
+            )
+            data["validation"] = self._loader(
+                self._subsample(ConcatDataset(unaugmented), validation_samples),
+                batch_size=batch_size,
+                num_workers=validation_workers,
+                shuffle=False,
+                seed=seed + 1,
+                persistent=False,
             )
 
         # A held-out subject is the only way to see overfitting locally: the
@@ -295,7 +333,8 @@ class Task3DataModule(DataModule[dict[str, DataLoader]]):
 
     @staticmethod
     def _loader(
-        dataset: Dataset, *, batch_size: int, num_workers: int, shuffle: bool, seed: int
+        dataset: Dataset, *, batch_size: int, num_workers: int, shuffle: bool, seed: int,
+        persistent: bool = True,
     ) -> DataLoader:
         return DataLoader(
             dataset,
@@ -303,7 +342,7 @@ class Task3DataModule(DataModule[dict[str, DataLoader]]):
             shuffle=shuffle,
             num_workers=num_workers,
             pin_memory=torch.cuda.is_available(),
-            persistent_workers=num_workers > 0,
+            persistent_workers=persistent and num_workers > 0,
             # The audit hook writes from inside the workers, and its file handle does not
             # survive the fork. This gives each worker its own pid-named log.
             worker_init_fn=reinit_for_worker,
@@ -369,6 +408,18 @@ class Task3MultiContrastDataModule(DataModule[dict[str, DataLoader]]):
                     ConcatDataset(validation), batch_size=batch_size,
                     num_workers=num_workers, shuffle=False, seed=seed + 1,
                 )
+        elif bool(self.params.get("validation_on_train", False)):
+            # Same audit-driven training-subset validation as Task3DataModule: a fixed,
+            # evenly strided, unaugmented subset of the training slices scored each epoch.
+            unaugmented = self._datasets(modalities, fields, crop_size, preprocessed_dir, split,
+                                         0.0, set(), exclude=True,
+                                         neighbour_offsets=neighbour_offsets)
+            data["validation"] = self._loader(
+                Task3DataModule._subsample(ConcatDataset(unaugmented),
+                                           int(self.params.get("validation_samples", 0))),
+                batch_size=batch_size, num_workers=min(num_workers, 2), shuffle=False,
+                seed=seed + 1, persistent=False,
+            )
         return data
 
     def _datasets(self, modalities, fields, crop_size, preprocessed_dir, split,
@@ -417,10 +468,11 @@ class Task3MultiContrastDataModule(DataModule[dict[str, DataLoader]]):
         return Subset(dataset, keep)
 
     @staticmethod
-    def _loader(dataset: Dataset, *, batch_size: int, num_workers: int, shuffle: bool, seed: int) -> DataLoader:
+    def _loader(dataset: Dataset, *, batch_size: int, num_workers: int, shuffle: bool, seed: int,
+                persistent: bool = True) -> DataLoader:
         return DataLoader(
             dataset, batch_size=batch_size, shuffle=shuffle, num_workers=num_workers,
-            pin_memory=torch.cuda.is_available(), persistent_workers=num_workers > 0,
+            pin_memory=torch.cuda.is_available(), persistent_workers=persistent and num_workers > 0,
             worker_init_fn=reinit_for_worker,   # see the note on the other loader
             generator=torch.Generator().manual_seed(seed),
         )

@@ -1,1 +1,6 @@
 * text=auto eol=crlf
+audit_monitor.py text eol=lf
+audit_utils.py text eol=lf
+audit_dataset.py text eol=lf
+train_task3_audit.py text eol=lf
+audit_mirror.py text eol=lf

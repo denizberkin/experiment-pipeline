@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 from tqdm import tqdm
 
 from eval_pipeline.components.trainers.base import Trainer
@@ -21,7 +22,10 @@ _LOGGER = None
 def audit_logger():
     global _LOGGER
     if _LOGGER is None:
-        _LOGGER = get_train_logger()
+        # console=False: the file is the record. The tools' default also echoes every
+        # line to stderr, which for ~200k micro-batch lines makes a notebook output cell
+        # unusable; the per-epoch summaries below still go to the console log.
+        _LOGGER = get_train_logger(console=False)
     return _LOGGER
 
 
@@ -30,7 +34,9 @@ def loss_weights(losses: dict[str, Any]) -> dict[str, float]:
     return {name: float(item.get("weight", 1.0)) for name, item in losses.items()}
 
 
-def block_mask(images: torch.Tensor, ratio: float, patch_size: int) -> torch.Tensor:
+def block_mask(
+    images: torch.Tensor, ratio: float, patch_size: int, generator: torch.Generator | None = None
+) -> torch.Tensor:
     if not 0.0 < ratio < 1.0:
         raise ValueError("mask_ratio must be between 0 and 1")
     if patch_size < 1:
@@ -42,8 +48,17 @@ def block_mask(images: torch.Tensor, ratio: float, patch_size: int) -> torch.Ten
         (height + patch_size - 1) // patch_size,
         (width + patch_size - 1) // patch_size,
         device=images.device,
+        generator=generator,
     ) < ratio
     return grid.repeat_interleave(patch_size, 2).repeat_interleave(patch_size, 3)[..., :height, :width]
+
+
+def masked_l1(prediction: torch.Tensor, images: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """L1 on the masked-out patches, restricted to non-air voxels where any exist."""
+    selected = mask.expand_as(images) & (images > -0.99)
+    if not selected.any():
+        selected = mask.expand_as(images)
+    return (prediction - images).abs()[selected].mean()
 
 
 def weighted_reconstruction_loss(
@@ -58,6 +73,26 @@ def weighted_reconstruction_loss(
         total = total + float(item.get("weight", 1.0)) * loss
         values[name] = float(loss.detach())
     return total, values
+
+
+def ssim_uniform7(prediction: torch.Tensor, target: torch.Tensor) -> float:
+    """SSIM as the challenge scorer computes it (skimage defaults: 7x7 uniform window,
+    unbiased covariance, border dropped, data_range 1 on [0, 1]). The same arithmetic as
+    components/losses/reconstruction.py::SSIMLoss, kept here so the validation metric is
+    reported whether or not that loss is configured."""
+    x = prediction.float().add(1).div(2)
+    y = target.float().add(1).div(2)
+    window, points = 7, 49
+    cov_norm = points / (points - 1)
+    mu_x = F.avg_pool2d(x, window, stride=1)
+    mu_y = F.avg_pool2d(y, window, stride=1)
+    vx = cov_norm * (F.avg_pool2d(x * x, window, stride=1) - mu_x * mu_x)
+    vy = cov_norm * (F.avg_pool2d(y * y, window, stride=1) - mu_y * mu_y)
+    vxy = cov_norm * (F.avg_pool2d(x * y, window, stride=1) - mu_x * mu_y)
+    c1, c2 = 0.01 ** 2, 0.03 ** 2
+    ssim = (((2 * mu_x * mu_y + c1) * (2 * vxy + c2))
+            / ((mu_x ** 2 + mu_y ** 2 + c1) * (vx + vy + c2)))
+    return float(ssim.mean())
 
 
 #: Joint domains are ``modality_index * len(FIELDS) + field_index`` with FIELDS ordered
@@ -89,6 +124,28 @@ def low_field_mask(
 
 @register_component("task3_unet_trainer", category="training")
 class Task3UNetTrainer(Trainer[dict[str, Any], torch.nn.Module, dict[str, Any]]):
+    """Masked-image pretraining followed by supervised fine-tuning of the conditional U-Net.
+
+    Two additions over the run that produced the submitted checkpoints, both exact no-ops
+    at their defaults:
+
+    ``accumulation_steps`` (default 1). The loader yields micro-batches of
+    ``data.params.batch_size`` and the optimizer steps once per ``accumulation_steps`` of
+    them, each loss scaled by 1/k. The network is InstanceNorm throughout, so no statistic
+    depends on how a batch is composed, and every configured loss is a per-sample mean over
+    equal-sized micro-batches -- the accumulated gradient is the batch-64 gradient up to
+    float rounding. This is what lets a 16 GB GPU reproduce the batch-64 runs.
+
+    ``resume_from``. A checkpoint written by ``_save`` carries the model, the optimizer,
+    the phase and the step or epoch it was written at, so a run that dies (a Colab session
+    ends, a data race) is continued from that point rather than restarted. Both phases are
+    resumable; a fine-tune checkpoint implies the pretraining it followed is complete.
+
+    The audit log receives one line per micro-batch (Rule I.3), one ``[Validation]`` line
+    per epoch and per pretraining validation interval (I.4) and one ``[Checkpoint]`` line
+    per saved checkpoint (I.5).
+    """
+
     def train(
         self,
         *,
@@ -102,21 +159,48 @@ class Task3UNetTrainer(Trainer[dict[str, Any], torch.nn.Module, dict[str, Any]])
         device = self._device()
         model = model.to(device)
         result: dict[str, Any] = {"device": str(device)}
+        print(f"Audit logging: {'enabled' if AUDIT_ENABLED else 'DISABLED'}", flush=True)
+
+        resume = None
+        resume_from = self.params.get("resume_from")
+        if resume_from:
+            resume = torch.load(resume_from, map_location=device, weights_only=False)
+            if not isinstance(resume, dict) or "model" not in resume or "phase" not in resume:
+                raise ValueError(f"{resume_from} is not a checkpoint written by this trainer")
+            model.load_state_dict(resume["model"])
+            print(f"Resuming from {resume_from}: phase={resume['phase']} "
+                  f"progress={resume['progress']}", flush=True)
+            result["resumed_from"] = str(resume_from)
 
         pretrain_steps = int(self.params.get("pretrain_steps", 0))
         if pretrain_steps:
-            if "pretrain" not in data:
-                raise ValueError("pretrain_steps > 0 requires data.params.include_retro=true")
-            result["pretrain"] = self._pretrain(
-                model, data["pretrain"], device, pretrain_steps, context
-            )
+            if resume is not None and resume["phase"] == "finetune":
+                print("Pretraining already complete in an earlier segment; skipping.", flush=True)
+                result["pretrain"] = {"steps": pretrain_steps, "skipped": True}
+            else:
+                if "pretrain" not in data:
+                    raise ValueError("pretrain_steps > 0 requires data.params.include_retro=true")
+                result["pretrain"] = self._pretrain(
+                    model, data["pretrain"], device, pretrain_steps, context,
+                    data.get("pretrain_validation"),
+                    resume if resume is not None and resume["phase"] == "pretrain" else None,
+                )
+            # The retrospective loader's persistent workers would otherwise sit on their
+            # memory for the whole fine-tune; dropping the last reference shuts them down.
+            data.pop("pretrain", None)
+            data.pop("pretrain_validation", None)
+            import gc
+
+            gc.collect()
 
         result["finetune"] = self._finetune(
-            model, data["train"], losses, device, context, data.get("validation")
+            model, data["train"], losses, device, context, data.get("validation"),
+            resume if resume is not None and resume["phase"] == "finetune" else None,
         )
         context.state["model"] = model
         return result
 
+    # ------------------------------------------------------------------ pretraining
     def _pretrain(
         self,
         model: torch.nn.Module,
@@ -124,6 +208,8 @@ class Task3UNetTrainer(Trainer[dict[str, Any], torch.nn.Module, dict[str, Any]])
         device: torch.device,
         steps: int,
         context: TrainingContext,
+        validation_loader: Any = None,
+        resume: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         optimizer = torch.optim.Adam(
             model.parameters(),
@@ -137,15 +223,56 @@ class Task3UNetTrainer(Trainer[dict[str, Any], torch.nn.Module, dict[str, Any]])
         ratio = float(self.params.get("mask_ratio", 0.5))
         patch_size = int(self.params.get("mask_patch_size", 16))
         save_every = int(self.params.get("pretrain_save_every", 10000))
+        val_every = int(self.params.get("pretrain_val_every", 0))
         log_checkpoints = bool(self.params.get("log_checkpoints", True))
         print_every = max(1, int(self.params.get("pretrain_print_every", 1000)))
+        accumulation = max(1, int(self.params.get("accumulation_steps", 1)))
         step = 0
         last_loss = 0.0
         use_amp = bool(self.params.get("amp", True)) and device.type == "cuda"
         scaler = torch.amp.GradScaler(device.type, enabled=use_amp)
+        if resume is not None:
+            optimizer.load_state_dict(resume["optimizer"])
+            step = int(resume["progress"])
+            if "scaler" in resume:
+                scaler.load_state_dict(resume["scaler"])
         model.train()
-        print(f"Pretraining: {steps} steps", flush=True)
+        print(f"Pretraining: {steps} steps (from {step}), accumulation x{accumulation}", flush=True)
 
+        validation: dict[str, Any] | None = None
+        best_validation = float("inf")
+
+        def validate() -> dict[str, Any] | None:
+            nonlocal validation, best_validation
+            if validation_loader is None:
+                return None
+            validation = self._validate_pretrain(model, validation_loader, device, ratio,
+                                                 patch_size, use_amp)
+            is_best = validation["masked_l1"] < best_validation
+            best_validation = min(best_validation, validation["masked_l1"])
+            audit_logger().info(
+                f"[Validation] Epoch:0, Iteration:{step}, ValTotalLoss:{validation['masked_l1']:.6f}, "
+                f"ValLosses:{{'masked_l1': {validation['masked_l1']:.6f}}}, "
+                f"ValMetrics:{validation['metrics']}, Stage:pretraining"
+            )
+            context.tracker.log_loss("validation_masked_l1", validation["masked_l1"], step=step,
+                                     stage="pretraining")
+            print(f"Pretraining validation [{step}/{steps}] masked_l1={validation['masked_l1']:.6f} "
+                  f"{validation['metrics']}", flush=True)
+            model.train()
+            validation["is_best"] = is_best
+            return validation
+
+        def save() -> Path:
+            path = self._save(model, optimizer, context.paths.artifacts_dir, "pretrain", step, scaler)
+            self._log_checkpoint(path, 0, validation, step=step, stage="pretraining")
+            if log_checkpoints:
+                context.tracker.log_artifact(path, artifact_path="checkpoints")
+            return path
+
+        micro = 0
+        last_validated = -1
+        optimizer.zero_grad(set_to_none=True)
         while step < steps:
             for batch in loader:
                 images = batch["image"].to(device)
@@ -153,40 +280,74 @@ class Task3UNetTrainer(Trainer[dict[str, Any], torch.nn.Module, dict[str, Any]])
                 mask = block_mask(images, ratio, patch_size)
                 with torch.amp.autocast(device.type, enabled=use_amp):
                     prediction = model(images.masked_fill(mask, 0.0), domains)
-                    selected = mask.expand_as(images) & (images > -0.99)
-                    if not selected.any():
-                        selected = mask.expand_as(images)
-                    loss = (prediction - images).abs()[selected].mean()
+                    loss = masked_l1(prediction, images, mask)
 
-                optimizer.zero_grad(set_to_none=True)
-                scaler.scale(loss).backward()
-                scaler.step(optimizer)
-                scaler.update()
-                step += 1
+                scaler.scale(loss / accumulation).backward()
+                micro += 1
                 last_loss = float(loss.detach())
+                stepped = micro % accumulation == 0
+                if stepped:
+                    scaler.step(optimizer)
+                    scaler.update()
+                    optimizer.zero_grad(set_to_none=True)
+                    step += 1
 
                 audit_logger().info(
-                    f"Epoch:0, Iteration:{step}, LR:{optimizer.param_groups[0]['lr']}, "
-                    f"Scheduler:None, BatchSize:{images.shape[0]}, Loss:{last_loss:.6f}, "
+                    f"Epoch:0, Iteration:{step if stepped else step + 1}, "
+                    f"MicroStep:{(micro - 1) % accumulation + 1}/{accumulation}, "
+                    f"LR:{optimizer.param_groups[0]['lr']}, Scheduler:None, "
+                    f"BatchSize:{images.shape[0]}, EffectiveBatchSize:{images.shape[0] * accumulation}, "
+                    f"Loss:{last_loss:.6f}, Losses:{{'masked_l1': {last_loss:.6f}}}, "
                     f"LossWeight:{{'masked_l1': 1.0}}, MemUsage:{get_mem_usage()}, "
                     f"Stage:pretraining"
                 )
+                if not stepped:
+                    continue
 
                 if step % print_every == 0 or step == steps:
                     context.tracker.log_loss("masked_l1", last_loss, step=step, stage="pretraining")
                     print(f"Pretraining [{step}/{steps}] masked_l1={last_loss:.6f}", flush=True)
-                if save_every > 0 and step % save_every == 0:
-                    checkpoint = self._save(model, optimizer, context.paths.artifacts_dir, "pretrain", step)
-                    if log_checkpoints:
-                        context.tracker.log_artifact(checkpoint, artifact_path="checkpoints")
+                if val_every > 0 and step % val_every == 0 and step != steps:
+                    validate()
+                    last_validated = step
+                if save_every > 0 and step % save_every == 0 and step != steps:
+                    # A checkpoint line reports the validation of the weights it saves,
+                    # never a stale one from an earlier interval.
+                    if last_validated != step:
+                        validate()
+                        last_validated = step
+                    save()
                 if step >= steps:
                     break
 
-        checkpoint = self._save(model, optimizer, context.paths.artifacts_dir, "pretrain", step)
-        if log_checkpoints:
-            context.tracker.log_artifact(checkpoint, artifact_path="checkpoints")
-        return {"steps": step, "loss": last_loss, "checkpoint": str(checkpoint)}
+        if last_validated != step:
+            validate()
+        checkpoint = save()
+        return {"steps": step, "loss": last_loss, "checkpoint": str(checkpoint),
+                "validation": validation}
 
+    def _validate_pretrain(self, model, loader, device, ratio, patch_size, use_amp) -> dict[str, Any]:
+        """Masked-L1 on a fixed set of slices with a fixed mask, so the curve is comparable
+        across intervals and across runs: only the weights change between two calls."""
+        model.eval()
+        generator = torch.Generator(device=device).manual_seed(int(self.params.get("validation_seed", 1234)))
+        total, ssim_total, seen = 0.0, 0.0, 0
+        with torch.no_grad():
+            for batch in loader:
+                images = batch["image"].to(device)
+                domains = batch["domain"].to(device).long()
+                mask = block_mask(images, ratio, patch_size, generator=generator)
+                with torch.amp.autocast(device.type, enabled=use_amp):
+                    prediction = model(images.masked_fill(mask, 0.0), domains)
+                    loss = masked_l1(prediction, images, mask)
+                total += float(loss.detach())
+                ssim_total += ssim_uniform7(prediction.float().clamp(-1, 1), images)
+                seen += 1
+        value = total / max(seen, 1)
+        return {"masked_l1": value,
+                "metrics": {"inpainted_ssim": round(ssim_total / max(seen, 1), 6), "batches": seen}}
+
+    # ------------------------------------------------------------------ fine-tuning
     def _finetune(
         self,
         model: torch.nn.Module,
@@ -195,6 +356,7 @@ class Task3UNetTrainer(Trainer[dict[str, Any], torch.nn.Module, dict[str, Any]])
         device: torch.device,
         context: TrainingContext,
         validation_loader: Any = None,
+        resume: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         epochs = int(self.params.get("epochs", 50))
         if epochs < 1:
@@ -208,6 +370,7 @@ class Task3UNetTrainer(Trainer[dict[str, Any], torch.nn.Module, dict[str, Any]])
         log_checkpoints = bool(self.params.get("log_checkpoints", True))
         learning_rate = float(self.params.get("learning_rate", 5e-5))
         encoder_scale = float(self.params.get("encoder_lr_scale", 1.0))
+        accumulation = max(1, int(self.params.get("accumulation_steps", 1)))
         # A model carrying a pretrained backbone can expose its own parameter
         # groups so the encoder steps slower than the freshly initialised
         # decoder. Anything else keeps the original single-group optimizer.
@@ -233,7 +396,14 @@ class Task3UNetTrainer(Trainer[dict[str, Any], torch.nn.Module, dict[str, Any]])
         if low_field_weight > 0.0:
             low_field_mask(torch.zeros(1, dtype=torch.long),
                            torch.zeros(1, dtype=torch.long), low_field_ends)  # validate early
-        print(f"Fine-tuning: {epochs} epochs", flush=True)
+        start_epoch = 1
+        if resume is not None:
+            optimizer.load_state_dict(resume["optimizer"])
+            if "scaler" in resume:
+                scaler.load_state_dict(resume["scaler"])
+            start_epoch = int(resume["progress"]) + 1
+        print(f"Fine-tuning: {epochs} epochs (from {start_epoch}), accumulation x{accumulation}",
+              flush=True)
         if low_field_weight > 0.0:
             print(f"0.1T loss weight: +{low_field_weight:g} on '{low_field_ends}' end(s)",
                   flush=True)
@@ -261,15 +431,29 @@ class Task3UNetTrainer(Trainer[dict[str, Any], torch.nn.Module, dict[str, Any]])
                 flush=True,
             )
 
-        # Global step counter for the audit log's Iteration field: it runs across epochs
-        # rather than resetting, so (Epoch, Iteration) is unique over the whole run.
-        iteration = 0
+        # Global optimizer-step counter for the audit log's Iteration field: it runs across
+        # epochs rather than resetting, so (Epoch, Iteration) is unique over the whole run.
+        # On resume it continues from where the interrupted segment's counter would be.
+        steps_per_epoch = -(-len(loader) // accumulation)
+        iteration = (start_epoch - 1) * steps_per_epoch
+        validation: dict[str, Any] | None = None
+        best_validation = float("inf")
 
-        for epoch in range(1, epochs + 1):
+        if start_epoch > epochs:
+            # Nothing left to train: the last checkpoint already is the final one.
+            checkpoint = Path(self.params["resume_from"])
+            print(f"All {epochs} epochs already complete: {checkpoint}", flush=True)
+            return {"epochs": epochs, "loss": float("nan"), "checkpoint": str(checkpoint),
+                    "skipped": True}
+
+        completed_epochs = start_epoch - 1
+        for epoch in range(start_epoch, epochs + 1):
             model.train()
             running_loss = 0.0
             running_values = {name: 0.0 for name in losses}
             batches = 0
+            micro = 0
+            optimizer.zero_grad(set_to_none=True)
             progress = tqdm(
                 loader,
                 desc=f"Epoch {epoch}/{epochs}",
@@ -303,21 +487,29 @@ class Task3UNetTrainer(Trainer[dict[str, Any], torch.nn.Module, dict[str, Any]])
                             )
                             loss = loss + low_field_weight * extra
 
-                optimizer.zero_grad(set_to_none=True)
-                scaler.scale(loss).backward()
-                scaler.step(optimizer)
-                scaler.update()
+                scaler.scale(loss / accumulation).backward()
+                micro += 1
+                # The last micro-batch of an epoch steps even if the group is short: with a
+                # drop_last=False loader the final group is whatever remains, exactly as a
+                # batch-64 loader's final batch is whatever remains.
+                stepped = micro % accumulation == 0 or micro == len(loader)
+                if stepped:
+                    scaler.step(optimizer)
+                    scaler.update()
+                    optimizer.zero_grad(set_to_none=True)
+                    iteration += 1
                 running_loss += float(loss.detach())
                 progress.set_postfix(loss=f"{float(loss.detach()):.4f}", refresh=False)
                 for name, value in values.items():
                     running_values[name] += value
                 batches += 1
-                iteration += 1
 
                 audit_logger().info(
-                    f"Epoch:{epoch}, Iteration:{iteration}, "
+                    f"Epoch:{epoch}, Iteration:{iteration if stepped else iteration + 1}, "
+                    f"MicroStep:{(micro - 1) % accumulation + 1}/{accumulation}, "
                     f"LR:{optimizer.param_groups[0]['lr']}, Scheduler:None, "
-                    f"BatchSize:{source.shape[0]}, Loss:{float(loss.detach()):.6f}, "
+                    f"BatchSize:{source.shape[0]}, EffectiveBatchSize:{source.shape[0] * accumulation}, "
+                    f"Loss:{float(loss.detach()):.6f}, "
                     f"Losses:{ {k: round(v, 6) for k, v in values.items()} }, "
                     f"LossWeight:{loss_weights(losses)}, MemUsage:{get_mem_usage()}, "
                     f"Stage:finetuning"
@@ -332,31 +524,34 @@ class Task3UNetTrainer(Trainer[dict[str, Any], torch.nn.Module, dict[str, Any]])
             # A held-out subject is the only signal that can actually see
             # overfitting; training loss falls right through it.
             monitored = last_loss
+            validation = None
             if validation_loader is not None:
-                model.eval()
-                total, seen = 0.0, 0
-                with torch.no_grad():
-                    for batch in validation_loader:
-                        with torch.amp.autocast(device.type, enabled=use_amp):
-                            validation_slice_pos = batch.get("slice_pos")
-                            if validation_slice_pos is not None:
-                                validation_slice_pos = validation_slice_pos.to(device)
-                            prediction = model(
-                                batch["source"].to(device),
-                                batch["target_domain"].to(device).long(),
-                                batch["source_domain"].to(device).long(),
-                                validation_slice_pos,
-                            )
-                            loss, _ = weighted_reconstruction_loss(
-                                losses, prediction, batch["target"].to(device)
-                            )
-                        total += float(loss.detach())
-                        seen += 1
-                validation_loss = total / max(seen, 1)
+                validation = self._validate_finetune(model, validation_loader, losses, device, use_amp)
+                validation_loss = validation["total"]
+                validation["is_best"] = validation_loss < best_validation
+                best_validation = min(best_validation, validation_loss)
                 context.tracker.log_loss("validation", validation_loss, step=epoch, stage="finetuning")
-                print(f"Validation [{epoch}/{epochs}] total={validation_loss:.6f}", flush=True)
+                for name, value in validation["losses"].items():
+                    context.tracker.log_loss(f"validation_{name}", value, step=epoch, stage="finetuning")
+                context.tracker.log_metric("validation_ssim", validation["metrics"]["ssim"],
+                                           step=epoch, stage="finetuning")
+                audit_logger().info(
+                    f"[Validation] Epoch:{epoch}, ValTotalLoss:{validation_loss:.6f}, "
+                    f"ValLosses:{validation['losses']}, ValMetrics:{validation['metrics']}, "
+                    f"TrainTotalLoss:{last_loss:.6f}, "
+                    f"TrainLosses:{ {k: round(v / max(batches, 1), 6) for k, v in running_values.items()} }, "
+                    f"Stage:finetuning"
+                )
+                print(f"Validation [{epoch}/{epochs}] total={validation_loss:.6f} "
+                      f"{validation['losses']} {validation['metrics']}", flush=True)
                 if str(self.params.get("early_stopping_monitor", "validation")) == "validation":
                     monitored = validation_loss
+            else:
+                audit_logger().info(
+                    f"[Validation] Epoch:{epoch}, ValTotalLoss:nan, ValLosses:{{}}, ValMetrics:{{}}, "
+                    f"TrainTotalLoss:{last_loss:.6f}, Note:'no validation loader configured', "
+                    f"Stage:finetuning"
+                )
 
             if patience > 0:
                 # best/best_epoch/best_state must move together, so the
@@ -387,8 +582,9 @@ class Task3UNetTrainer(Trainer[dict[str, Any], torch.nn.Module, dict[str, Any]])
                         flush=True,
                     )
 
-            if save_every > 0 and epoch % save_every == 0:
-                checkpoint = self._save(model, optimizer, context.paths.artifacts_dir, "finetune", epoch)
+            if save_every > 0 and epoch % save_every == 0 and not (epoch == epochs and not stopped_early):
+                checkpoint = self._save(model, optimizer, context.paths.artifacts_dir, "finetune", epoch, scaler)
+                self._log_checkpoint(checkpoint, epoch, validation, stage="finetuning")
                 if log_checkpoints:
                     context.tracker.log_artifact(checkpoint, artifact_path="checkpoints")
 
@@ -403,8 +599,9 @@ class Task3UNetTrainer(Trainer[dict[str, Any], torch.nn.Module, dict[str, Any]])
             print(f"Restored best weights from epoch {best_epoch}.", flush=True)
 
         checkpoint = self._save(
-            model, optimizer, context.paths.artifacts_dir, "finetune", completed_epochs
+            model, optimizer, context.paths.artifacts_dir, "finetune", completed_epochs, scaler
         )
+        self._log_checkpoint(checkpoint, completed_epochs, validation, stage="finetuning", final=True)
         if log_checkpoints:
             context.tracker.log_artifact(checkpoint, artifact_path="checkpoints")
         summary: dict[str, Any] = {
@@ -412,6 +609,8 @@ class Task3UNetTrainer(Trainer[dict[str, Any], torch.nn.Module, dict[str, Any]])
             "loss": last_loss,
             "checkpoint": str(checkpoint),
         }
+        if validation is not None:
+            summary["validation"] = validation
         if patience > 0:
             summary["stopped_early"] = stopped_early
             summary["best_epoch"] = best_epoch
@@ -421,6 +620,52 @@ class Task3UNetTrainer(Trainer[dict[str, Any], torch.nn.Module, dict[str, Any]])
                 summary[f"best_{monitor}_loss"] = best_train
         return summary
 
+    def _validate_finetune(self, model, loader, losses, device, use_amp) -> dict[str, Any]:
+        model.eval()
+        total, seen = 0.0, 0
+        per_loss = {name: 0.0 for name in losses}
+        ssim_total = 0.0
+        with torch.no_grad():
+            for batch in loader:
+                target = batch["target"].to(device)
+                with torch.amp.autocast(device.type, enabled=use_amp):
+                    slice_pos = batch.get("slice_pos")
+                    if slice_pos is not None:
+                        slice_pos = slice_pos.to(device)
+                    prediction = model(
+                        batch["source"].to(device),
+                        batch["target_domain"].to(device).long(),
+                        batch["source_domain"].to(device).long(),
+                        slice_pos,
+                    )
+                    loss, values = weighted_reconstruction_loss(losses, prediction, target)
+                total += float(loss.detach())
+                for name, value in values.items():
+                    per_loss[name] += value
+                # Eval-mode forward already clamps to [-1, 1], as inference does.
+                ssim_total += ssim_uniform7(prediction, target)
+                seen += 1
+        n = max(seen, 1)
+        return {
+            "total": total / n,
+            "losses": {name: round(value / n, 6) for name, value in per_loss.items()},
+            "metrics": {"ssim": round(ssim_total / n, 6), "batches": seen},
+        }
+
+    # ------------------------------------------------------------------ plumbing
+    def _log_checkpoint(self, path: Path, epoch: int, validation: dict[str, Any] | None,
+                        *, stage: str, step: int | None = None, final: bool = False) -> None:
+        loss = validation.get("total", validation.get("masked_l1")) if validation else float("nan")
+        metrics = dict(validation.get("metrics", {})) if validation else {}
+        if step is not None:
+            metrics["iteration"] = step
+        if final:
+            metrics["final"] = True
+        audit_logger().info(
+            f"[Checkpoint] Saved to: {path} | Epoch:{epoch}, "
+            f"IsBest:{bool(validation and validation.get('is_best'))}, "
+            f"ValLoss:{loss:.6f}, ValMetrics:{metrics}, Stage:{stage}"
+        )
 
     def _device(self) -> torch.device:
         configured = self.params.get("device")
@@ -438,15 +683,16 @@ class Task3UNetTrainer(Trainer[dict[str, Any], torch.nn.Module, dict[str, Any]])
         directory: Path,
         phase: str,
         progress: int,
+        scaler: torch.amp.GradScaler | None = None,
     ) -> Path:
         path = directory / f"task3_unet_{phase}_{progress}.pt"
-        torch.save(
-            {
-                "model": model.state_dict(),
-                "optimizer": optimizer.state_dict(),
-                "phase": phase,
-                "progress": progress,
-            },
-            path,
-        )
+        payload = {
+            "model": model.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "phase": phase,
+            "progress": progress,
+        }
+        if scaler is not None:
+            payload["scaler"] = scaler.state_dict()
+        torch.save(payload, path)
         return path

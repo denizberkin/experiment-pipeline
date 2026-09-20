@@ -74,7 +74,10 @@ class LocalExperimentTracker(ExperimentTracker):
         return target
 
     def _prepare_dirs(self) -> None:
-        if self._has_results():
+        # ``resume = true`` is set by a caller that is continuing a run from one of its
+        # own checkpoints (train_task3_audit.py); the artifacts it finds there are the
+        # ones it is about to extend, not a second run's to be merged with.
+        if self._has_results() and not bool(self.params.get("resume", False)):
             raise FileExistsError(
                 f"Experiment output already exists: {self.paths.experiment_dir}. "
                 "Choose a unique [experiment].name or archive the existing output."

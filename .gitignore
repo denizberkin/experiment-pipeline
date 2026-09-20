@@ -20,3 +20,5 @@ checkpoint/*
 *.db
 *.db-shm
 *.db-wal
+console-logs/
+audit-logs/
