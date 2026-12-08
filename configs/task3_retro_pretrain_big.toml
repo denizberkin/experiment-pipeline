@@ -12,7 +12,7 @@ name = "mlflow"
 [tracking.params]
 experiment_name = "task3-conditional-unet"
 run_name = "task3_retro_pretrain_big"
-tracking_uri = "sqlite:////home/ruru/Documents/deniz/mri_fields/mrixfields-analysis/mlflow.db"
+tracking_uri = "sqlite:///mlflow.db"
 
 [registry]
 paths = [
@@ -31,8 +31,6 @@ field_strengths = ["0.1T", "1.5T", "3T", "5T", "7T"]
 crop_size = [368, 448]
 batch_size = 64
 num_workers = 8
-data_dir = "/home/ruru/Documents/deniz/mri_fields/data"
-preprocessed_dir = "/home/ruru/Documents/deniz/mri_fields/data_preprocessed"
 seed = 1
 include_retro = true          # builds data["pretrain"] from retro_train; required by pretrain_steps > 0
 use_preprocessed = true

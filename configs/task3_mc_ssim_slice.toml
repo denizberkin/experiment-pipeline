@@ -19,7 +19,7 @@ name = "mlflow"
 [tracking.params]
 experiment_name = "task3-conditional-unet"
 run_name = "task3_mc_ssim_slice"
-tracking_uri = "sqlite:////home/ruru/Documents/deniz/mri_fields/mrixfields-analysis/mlflow.db"
+tracking_uri = "sqlite:///mlflow.db"
 
 [registry]
 paths = [
@@ -38,8 +38,6 @@ field_strengths = ["0.1T", "1.5T", "3T", "5T", "7T"]
 crop_size = [368, 448]
 batch_size = 64
 num_workers = 8
-data_dir = "/home/ruru/Documents/deniz/mri_fields/data"
-preprocessed_dir = "/home/ruru/Documents/deniz/mri_fields/data_preprocessed"
 seed = 1
 include_retro = false         # pretrain_steps = 0, so the retrospective loader is not needed
 use_preprocessed = true
@@ -74,7 +72,7 @@ slice_conditioning = true
 # Start from the finished 30k-step pretraining rather than repeating it: scaling pretraining
 # past 12k added ~nothing (+0.0007 SSIM on 36/60), while the fine-tune was still climbing at
 # e25 (better than e10 on 55/60). Spend the GPU on epochs, not on more MIM.
-checkpoint = "/home/ruru/Documents/deniz/mri_fields/mrixfields-analysis/experiment-pipeline/runs/task3_retro_pretrain_big/artifacts/widened4_from_e25.pt"
+checkpoint = "runs/task3_retro_pretrain_big/artifacts/widened4_from_e25.pt"  # relative to experiment-pipeline/, written by scripts/widen_input_channels.py
 
 [training]
 name = "task3_unet_trainer"
